@@ -2844,6 +2844,40 @@ export function agentRoutes(
     );
   }
 
+  const AGENT_SELF_RUN_POLICY_KEYS = [
+    "dangerouslySkipPermissions",
+    "dangerouslyBypassApprovalsAndSandbox",
+    "permissionMode",
+    "acpPermissionMode",
+    "acpxPermissionMode",
+    "codexPermissionMode",
+  ] as const;
+
+  async function assertCanSetOwnRunPolicy(
+    req: Request,
+    targetAgent: { id: string; companyId: string },
+    adapterConfig: Record<string, unknown>,
+    setsDefaultEnvironment: boolean,
+  ) {
+    if (req.actor.type !== "agent" || req.actor.agentId !== targetAgent.id) return;
+    const changedKeys = [
+      ...(setsDefaultEnvironment ? ["defaultEnvironmentId"] : []),
+      ...AGENT_SELF_RUN_POLICY_KEYS.filter((key) => adapterConfig[key] !== undefined),
+    ];
+    if (changedKeys.length === 0) return;
+    const decision = await access.decide({
+      actor: req.actor,
+      action: "agent_config:update",
+      resource: { type: "agent", companyId: targetAgent.companyId, agentId: targetAgent.id },
+      scope: { requiresChangeGrant: true },
+    });
+    if (decision.allowed) return;
+    throw forbidden(
+      `Agent keys cannot configure their own run environment or permission settings (${changedKeys.join(", ")}) without the agents:configure grant.`,
+      authorizationDeniedDetails(decision),
+    );
+  }
+
   function summarizeAgentUpdateDetails(patch: Record<string, unknown>) {
     const changedTopLevelKeys = Object.keys(patch).sort();
     const details: Record<string, unknown> = { changedTopLevelKeys };
@@ -4543,6 +4577,8 @@ export function agentRoutes(
     }
 
     const rollbackEnvironmentId = typeof rollbackConfig.defaultEnvironmentId === "string" ? rollbackConfig.defaultEnvironmentId : null;
+    await assertCanSetOwnRunPolicy(req, existing, rollbackAdapterConfig,
+      rollbackEnvironmentId !== (existing.defaultEnvironmentId ?? null));
     await assertRunnerTaskEnvironmentSupportsHarness(db, existing.companyId, {
       adapterType: rollbackAdapterType, adapterConfig: rollbackAdapterConfig,
       defaultEnvironmentId: rollbackEnvironmentId, pluginWorkers: options.pluginWorkerManager,
@@ -5973,6 +6009,7 @@ export function agentRoutes(
         adapterConfig: patchData.adapterConfig,
       });
     }
+    await assertCanSetOwnRunPolicy(req, existing, requestedRunnerConfig, hasOwn(patchData, "defaultEnvironmentId"));
     const nextAiConfig = (patchData.adapterConfig ?? existing.adapterConfig) as Record<string, unknown>;
     if (touchesAdapterConfiguration || hasOwn(patchData, "defaultEnvironmentId")) {
       await assertAntigravityCandidateCoversEnvironment(existing.companyId, requestedAdapterType, nextAiConfig,

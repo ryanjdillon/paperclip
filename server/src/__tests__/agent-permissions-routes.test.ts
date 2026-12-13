@@ -1180,6 +1180,140 @@ describe("agent permission routes", () => {
     expect(mockAgentService.rollbackConfigRevision).toHaveBeenCalledOnce();
   });
 
+  const selfAgentActor = { type: "agent", agentId, companyId, source: "agent_key", runId: "run-1" } as const;
+  const peerAgentActor = { ...selfAgentActor, agentId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" } as const;
+  const localEnvironmentId = "44444444-4444-4444-8444-444444444444";
+  const denyChangeGrant = () => mockAccessService.decide.mockImplementation(
+    async (input: { action?: string; scope?: { requiresChangeGrant?: boolean } }) => {
+      const allowed = !input.scope?.requiresChangeGrant;
+      return {
+        allowed,
+        action: input.action,
+        reason: allowed ? "allow_self" : "deny_no_grant",
+        explanation: allowed ? "Allowed by test self access" : "Missing test change grant",
+      };
+    },
+  );
+
+  it.each([
+    ["dangerouslySkipPermissions", true],
+    ["dangerouslyBypassApprovalsAndSandbox", true],
+    ["permissionMode", "bypassPermissions"],
+    ["acpPermissionMode", "approve-all"],
+    ["acpxPermissionMode", "approve-all"],
+    ["codexPermissionMode", "never"],
+  ])("blocks an agent from setting its own %s", async (key, value) => {
+    mockAgentService.getById.mockResolvedValue({ ...baseAgent, adapterType: "claude_local" });
+    denyChangeGrant();
+    const app = await createApp(selfAgentActor);
+    const res = await requestApp(app, (baseUrl) => request(baseUrl)
+      .patch(`/api/agents/${agentId}`)
+      .send({ adapterConfig: { [key]: value } }));
+
+    expect(res.status).toBe(403);
+    expect(res.body.error).toContain(`own run environment or permission settings (${key})`);
+    expect(mockAgentService.update).not.toHaveBeenCalled();
+  });
+
+  it("blocks an agent from setting its own permission setting to the stored value", async () => {
+    mockAgentService.getById.mockResolvedValue({
+      ...baseAgent,
+      adapterType: "claude_local",
+      adapterConfig: { model: "claude-sonnet-4-5", dangerouslySkipPermissions: false },
+    });
+    denyChangeGrant();
+    const app = await createApp(selfAgentActor);
+    const res = await requestApp(app, (baseUrl) => request(baseUrl)
+      .patch(`/api/agents/${agentId}`)
+      .send({ adapterConfig: { model: "claude-sonnet-4-5", dangerouslySkipPermissions: false } }));
+
+    expect(res.status).toBe(403);
+    expect(res.body.error).toContain("own run environment or permission settings (dangerouslySkipPermissions)");
+    expect(mockAgentService.update).not.toHaveBeenCalled();
+  });
+
+  it.each([localEnvironmentId, null])("blocks an agent from setting its own defaultEnvironmentId to %s", async (environmentId) => {
+    mockEnvironmentService.getById.mockResolvedValue({ id: localEnvironmentId, companyId, driver: "local", config: {} });
+    mockAgentService.getById.mockResolvedValue({ ...baseAgent, adapterType: "claude_local", defaultEnvironmentId: localEnvironmentId });
+    denyChangeGrant();
+    const app = await createApp(selfAgentActor);
+    const res = await requestApp(app, (baseUrl) => request(baseUrl)
+      .patch(`/api/agents/${agentId}`)
+      .send({ defaultEnvironmentId: environmentId }));
+
+    expect(res.status).toBe(403);
+    expect(res.body.error).toContain("own run environment or permission settings (defaultEnvironmentId)");
+    expect(mockAgentService.update).not.toHaveBeenCalled();
+  });
+
+  it("blocks an agent from rolling back to its own revision with a permission setting", async () => {
+    const revisionId = "33333333-3333-4333-8333-333333333333";
+    mockAgentService.getConfigRevision.mockResolvedValue({
+      id: revisionId,
+      afterConfig: { adapterType: "claude_local", adapterConfig: { dangerouslySkipPermissions: true }, runtimeConfig: {} },
+    });
+    denyChangeGrant();
+    const app = await createApp(selfAgentActor);
+    const res = await requestApp(app, (baseUrl) => request(baseUrl)
+      .post(`/api/agents/${agentId}/config-revisions/${revisionId}/rollback`));
+
+    expect(res.status).toBe(403);
+    expect(res.body.error).toContain("own run environment or permission settings (dangerouslySkipPermissions)");
+    expect(mockAgentService.rollbackConfigRevision).not.toHaveBeenCalled();
+  });
+
+  it("blocks an agent from rolling back to its own revision with another environment", async () => {
+    const revisionId = "33333333-3333-4333-8333-333333333333";
+    mockEnvironmentService.getById.mockResolvedValue({ id: localEnvironmentId, companyId, driver: "local", config: {} });
+    mockAgentService.getConfigRevision.mockResolvedValue({
+      id: revisionId,
+      afterConfig: { adapterType: "claude_local", adapterConfig: {}, runtimeConfig: {}, defaultEnvironmentId: localEnvironmentId },
+    });
+    denyChangeGrant();
+    const app = await createApp(selfAgentActor);
+    const res = await requestApp(app, (baseUrl) => request(baseUrl)
+      .post(`/api/agents/${agentId}/config-revisions/${revisionId}/rollback`));
+
+    expect(res.status).toBe(403);
+    expect(res.body.error).toContain("own run environment or permission settings (defaultEnvironmentId)");
+    expect(mockAgentService.rollbackConfigRevision).not.toHaveBeenCalled();
+  });
+
+  it("allows an agent to change its own model", async () => {
+    denyChangeGrant();
+    mockAgentService.getById.mockResolvedValue({ ...baseAgent, adapterType: "claude_local" });
+    const app = await createApp(selfAgentActor);
+    const res = await requestApp(app, (baseUrl) => request(baseUrl)
+      .patch(`/api/agents/${agentId}`)
+      .send({ adapterConfig: { model: "claude-sonnet-4-5" } }));
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(mockAgentService.update).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["an agent with the change grant on itself", selfAgentActor],
+    ["a granted peer agent", peerAgentActor],
+    ["a board user", { type: "board", userId: "board-user", source: "local_implicit", isInstanceAdmin: true, companyIds: [companyId] }],
+  ] as const)("allows %s to set an agent's environment and permission settings", async (_label, actor) => {
+    mockEnvironmentService.getById.mockResolvedValue({ id: localEnvironmentId, companyId, driver: "local", config: {} });
+    mockAgentService.getById.mockResolvedValue({ ...baseAgent, adapterType: "claude_local", defaultEnvironmentId: null });
+    const app = await createApp(actor);
+    const res = await requestApp(app, (baseUrl) => request(baseUrl)
+      .patch(`/api/agents/${agentId}`)
+      .send({ defaultEnvironmentId: localEnvironmentId, adapterConfig: { dangerouslySkipPermissions: true, permissionMode: "bypassPermissions" } }));
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(mockAgentService.update).toHaveBeenCalledWith(
+      agentId,
+      expect.objectContaining({
+        defaultEnvironmentId: localEnvironmentId,
+        adapterConfig: expect.objectContaining({ dangerouslySkipPermissions: true, permissionMode: "bypassPermissions" }),
+      }),
+      expect.anything(),
+    );
+  });
+
   it("blocks agent-authenticated self-updates that set instructions bundle roots", async () => {
     const app = await createApp({
       type: "agent",

@@ -88,6 +88,25 @@ PATCH /api/agents/{agentId}
 }
 ```
 
+### Settings an agent cannot change on its own record
+
+An agent key needs the `agents:configure` grant to set these values on its own
+agent record:
+
+- `defaultEnvironmentId`
+- `adapterConfig.dangerouslySkipPermissions`
+- `adapterConfig.dangerouslyBypassApprovalsAndSandbox`
+- `adapterConfig.permissionMode`
+- `adapterConfig.acpPermissionMode`
+- `adapterConfig.acpxPermissionMode`
+- `adapterConfig.codexPermissionMode`
+
+Without the grant, the request fails with `403` when it includes one of these
+keys, also when the value does not change. Without the grant, a configuration
+rollback by the agent fails with `403` when the revision includes one of the
+`adapterConfig` keys or has a different `defaultEnvironmentId`. A board user, or
+a peer agent that may configure the target agent, can still set these values.
+
 ### Protected environment variables
 
 A plugin environment driver can declare `protectedEnvironmentKeys`: variables
