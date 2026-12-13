@@ -1459,14 +1459,59 @@ function resolveGeminiSkillsHome(config: Record<string, unknown>): string {
   return path.join(configuredHome, ".gemini", "skills");
 }
 
+async function prepareGeminiSkillBundle(input: {
+  stateDir: string;
+  skillSetKey: string;
+  selectedSkills: PaperclipSkillEntry[];
+  onLog: AdapterExecutionContext["onLog"];
+}): Promise<string | null> {
+  const bundleDir = path.join(input.stateDir, "runtime-skills", "gemini", input.skillSetKey, ".gemini", "skills");
+  await fs.mkdir(bundleDir, { recursive: true });
+  let materialized = 0;
+  for (const entry of input.selectedSkills) {
+    try {
+      await materializePaperclipSkillCopy(entry.source, path.join(bundleDir, entry.runtimeName));
+      materialized += 1;
+    } catch (err) {
+      await input.onLog(
+        "stderr",
+        `[paperclip] Failed to materialize ACPX Gemini skill "${entry.key}" into ${bundleDir}: ${err instanceof Error ? err.message : String(err)}\n`,
+      );
+    }
+  }
+  return materialized > 0 ? bundleDir : null;
+}
+
 async function prepareGeminiSkillRuntime(input: {
   config: Record<string, unknown>;
   moduleDir: string;
+  stateDir: string;
+  executionTargetIsRemote: boolean;
   onLog: AdapterExecutionContext["onLog"];
-}): Promise<{ identity: Record<string, unknown>; commandNotes: string[] }> {
+}): Promise<{ identity: Record<string, unknown>; commandNotes: string[]; bundleDir: string | null }> {
   const { selectedSkills, desiredSkillNames } = await resolveSelectedRuntimeSkills(input.config, input.moduleDir);
   const skillSetKey = await buildSkillSetKey({ skills: selectedSkills, label: "gemini" });
   const skillsHome = resolveGeminiSkillsHome(input.config);
+  const identity = {
+    mode: "gemini",
+    skillSetKey,
+    desiredSkillNames,
+    selectedSkills: selectedSkills.map((entry) => entry.runtimeName).sort(),
+    skillsHome,
+  };
+  if (input.executionTargetIsRemote) {
+    const bundleDir = await prepareGeminiSkillBundle({
+      stateDir: input.stateDir,
+      skillSetKey,
+      selectedSkills,
+      onLog: input.onLog,
+    });
+    return {
+      identity,
+      commandNotes: bundleDir ? [`Prepared ${selectedSkills.length} ACPX Gemini skill(s) at ${bundleDir}.`] : [],
+      bundleDir,
+    };
+  }
   await fs.mkdir(skillsHome, { recursive: true });
 
   const allowedSkillNames = selectedSkills.map((entry) => entry.runtimeName);
@@ -1502,16 +1547,11 @@ async function prepareGeminiSkillRuntime(input: {
   }
 
   return {
-    identity: {
-      mode: "gemini",
-      skillSetKey,
-      desiredSkillNames,
-      selectedSkills: selectedSkills.map((entry) => entry.runtimeName).sort(),
-      skillsHome,
-    },
+    identity,
     commandNotes: selectedSkills.length > 0
       ? [`Prepared ${selectedSkills.length} ACPX Gemini skill(s) at ${skillsHome}.`]
       : [],
+    bundleDir: null,
   };
 }
 
@@ -2174,9 +2214,9 @@ async function buildRuntime(input: {
   // The host directory a remote run stages as the `skills` asset. The engine
   // uses it to rewrite `skillPromptInstructions` and `skillsIdentity` onto
   // the in-sandbox copy, once `stagedRuntime` is known (see the rewrite
-  // below, after `placeWorkspace` returns). This field is `null` for every
-  // non-Claude agent, and for a Claude run with no skill selected.
+  // below, after `placeWorkspace` returns).
   let claudeSkillsBundleDir: string | null = null;
+  let geminiSkillsBundleDir: string | null = null;
   let paperclipClaudeSettings: PaperclipClaudeSettingsResult | null = null;
   if (acpxAgent === "claude") {
     const preparedSkills = await prepareClaudeSkillRuntime({
@@ -2230,10 +2270,13 @@ async function buildRuntime(input: {
     const preparedSkills = await prepareGeminiSkillRuntime({
       config,
       moduleDir: input.engine.moduleDir,
+      stateDir,
+      executionTargetIsRemote,
       onLog: input.ctx.onLog,
     });
     skillsIdentity = preparedSkills.identity;
     skillCommandNotes.push(...preparedSkills.commandNotes);
+    geminiSkillsBundleDir = preparedSkills.bundleDir;
   } else {
     // A minimal, separate Grok seam: only the company-scoped `GROK_HOME`
     // binding, so a Grok run authenticates from the credential a completed
@@ -2495,7 +2538,7 @@ async function buildRuntime(input: {
               env,
               onLog: input.ctx.onLog,
               onRuntimeProgress: input.ctx.onRuntimeProgress,
-              skillsBundleDir: claudeSkillsBundleDir,
+              skillsBundleDir: claudeSkillsBundleDir ?? geminiSkillsBundleDir,
               stage,
             }) : { stagedRuntime: await stage([]) };
             return {

@@ -588,6 +588,155 @@ describe("gemini_local ACP lane", () => {
     expect(Object.keys(meta[0]?.env ?? {}).filter((key) => key.startsWith("XDG_"))).toEqual([]);
   });
 
+  it("stages only the run's selected skills and ignores other entries in the shared Gemini skills home", async () => {
+    const root = await makeTempRoot("paperclip-gemini-acp-per-run-skills-");
+    const localCwd = path.join(root, "worktree");
+    const remoteCwd = path.join(root, "remote-workspace");
+    const hostHome = path.join(root, "home");
+    await fs.mkdir(localCwd, { recursive: true });
+    await fs.mkdir(remoteCwd, { recursive: true });
+    const skillSource = path.join(root, "skills", "review");
+    await fs.mkdir(skillSource, { recursive: true });
+    await fs.writeFile(path.join(skillSource, "SKILL.md"), "---\n---\nUse the review skill.\n", "utf8");
+    const sharedSkillsHome = path.join(hostHome, ".gemini", "skills");
+    await fs.mkdir(sharedSkillsHome, { recursive: true });
+    await fs.symlink(path.join(root, "removed-skill"), path.join(sharedSkillsHome, "other-agent-skill"));
+    const otherSkillSource = path.join(root, "skills", "other");
+    await fs.mkdir(otherSkillSource, { recursive: true });
+    await fs.writeFile(path.join(otherSkillSource, "SKILL.md"), "---\n---\nOther agent skill.\n", "utf8");
+    await fs.symlink(otherSkillSource, path.join(sharedSkillsHome, "other"));
+    process.env.HOME = hostHome;
+    delete process.env.GEMINI_API_KEY;
+
+    const meta: AdapterInvocationMeta[] = [];
+    const execute = createGeminiAcpExecutor({
+      createRuntime: (options) => new FakeRuntime(options) as never,
+    });
+
+    const result = await execute(
+      buildContext(localCwd, {
+        config: {
+          engine: "acp",
+          cwd: localCwd,
+          agentCommand: "node ./fake-acp.js",
+          stateDir: path.join(root, "state"),
+          env: { HOME: hostHome },
+          promptTemplate: "Do the assigned work.",
+          paperclipRuntimeSkills: [{ key: "company/review", runtimeName: "review", source: skillSource }],
+          paperclipSkillSync: { desiredSkills: ["company/review"] },
+        },
+        context: {
+          issueId: "issue-1",
+          paperclipWorkspace: { cwd: localCwd, source: "project_workspace", workspaceId: "workspace-1" },
+        },
+        executionTarget: {
+          kind: "remote",
+          transport: "sandbox",
+          providerKey: "fake-plugin",
+          remoteCwd,
+          runner: createLocalSandboxRunner(),
+        } as never,
+        authToken: "real-run-jwt",
+        onMeta: async (payload) => {
+          meta.push(payload);
+        },
+      }),
+    );
+
+    expect(result.errorMessage ?? null).toBeNull();
+    expect(result.exitCode).toBe(0);
+    const remappedHome = String(meta[0]?.env?.HOME ?? "");
+    expect(remappedHome).toContain(".paperclip-runtime");
+    await expect(fs.readdir(path.join(remappedHome, ".gemini", "skills"))).resolves.toEqual(["review"]);
+    await expect(
+      fs.readFile(path.join(remappedHome, ".gemini", "skills", "review", "SKILL.md"), "utf8"),
+    ).resolves.toContain("review skill");
+    expect((await fs.readdir(sharedSkillsHome)).sort()).toEqual(["other", "other-agent-skill"]);
+  });
+
+  it("stages no skills asset for a remote ACP run with no selected skill", async () => {
+    const root = await makeTempRoot("paperclip-gemini-acp-no-skills-");
+    const localCwd = path.join(root, "worktree");
+    const remoteCwd = path.join(root, "remote-workspace");
+    await fs.mkdir(localCwd, { recursive: true });
+    await fs.mkdir(remoteCwd, { recursive: true });
+    const skillSource = path.join(root, "skills", "review");
+    await fs.mkdir(skillSource, { recursive: true });
+    await fs.writeFile(path.join(skillSource, "SKILL.md"), "---\n---\nUse the review skill.\n", "utf8");
+    delete process.env.GEMINI_API_KEY;
+
+    const meta: AdapterInvocationMeta[] = [];
+    const execute = createGeminiAcpExecutor({
+      createRuntime: (options) => new FakeRuntime(options) as never,
+    });
+
+    const result = await execute(
+      buildContext(localCwd, {
+        config: {
+          engine: "acp",
+          cwd: localCwd,
+          agentCommand: "node ./fake-acp.js",
+          stateDir: path.join(root, "state"),
+          env: { HOME: path.join(root, "home") },
+          promptTemplate: "Do the assigned work.",
+          paperclipRuntimeSkills: [{ key: "company/review", runtimeName: "review", source: skillSource }],
+          paperclipSkillSync: { desiredSkills: [] },
+        },
+        executionTarget: {
+          kind: "remote",
+          transport: "sandbox",
+          providerKey: "fake-plugin",
+          remoteCwd,
+          runner: createLocalSandboxRunner(),
+        } as never,
+        authToken: "real-run-jwt",
+        onMeta: async (payload) => {
+          meta.push(payload);
+        },
+      }),
+    );
+
+    expect(result.exitCode).toBe(0);
+    const remappedHome = String(meta[0]?.env?.HOME ?? "");
+    expect(remappedHome).toContain(".paperclip-runtime");
+    await expect(fs.stat(path.join(remappedHome, "skills"))).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(fs.stat(path.join(remappedHome, ".gemini", "skills"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("links the selected skills into the shared Gemini skills home for a local ACP run", async () => {
+    const root = await fs.realpath(await makeTempRoot("paperclip-gemini-acp-local-skills-"));
+    const hostHome = path.join(root, "home");
+    const skillSource = path.join(root, "skills", "review");
+    await fs.mkdir(skillSource, { recursive: true });
+    await fs.writeFile(path.join(skillSource, "SKILL.md"), "---\n---\nUse the review skill.\n", "utf8");
+    process.env.HOME = hostHome;
+    const runtime = new FakeRuntime({});
+    const execute = createGeminiAcpExecutor({
+      createRuntime: (options) => {
+        Object.assign(runtime.options, options);
+        return runtime as never;
+      },
+    });
+
+    const result = await execute(buildContext(root, {
+      config: {
+        engine: "acp",
+        cwd: root,
+        stateDir: path.join(root, "state"),
+        command: "fake-gemini",
+        env: { HOME: hostHome },
+        promptTemplate: "Do the assigned work.",
+        paperclipRuntimeSkills: [{ key: "company/review", runtimeName: "review", source: skillSource }],
+        paperclipSkillSync: { desiredSkills: ["company/review"] },
+      },
+    }));
+
+    expect(result.exitCode).toBe(0);
+    const linked = path.join(hostHome, ".gemini", "skills", "review");
+    expect((await fs.lstat(linked)).isSymbolicLink()).toBe(true);
+    await expect(fs.realpath(linked)).resolves.toBe(skillSource);
+  });
+
   it("test_gemini_acp_seam_registers_workspace_sync_back", async () => {
     const root = await makeTempRoot("paperclip-gemini-acp-syncback-");
     const localCwd = path.join(root, "worktree");
